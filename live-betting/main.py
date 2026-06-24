@@ -22,6 +22,9 @@ API_KEY        = os.getenv("API_FOOTBALL_KEY", "")
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
 OPENAI_MODEL   = os.getenv("OPENAI_MODEL", "gpt-4o-mini")  # modèle économique par défaut
 
+TELEGRAM_TOKEN   = os.getenv("TELEGRAM_BOT_TOKEN", "")
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
+
 API_BASE_URL = "https://v3.football.api-sports.io"
 HEADERS = {"x-apisports-key": API_KEY}
 
@@ -384,6 +387,72 @@ def print_performance_stats() -> None:
     print()
 
 
+# ─── Notifications Telegram ──────────────────────────────────────────────────
+
+def send_telegram_alert(fixture: dict, stats: dict, ai_text: str) -> None:
+    """Envoie une notification Telegram structurée sur téléphone."""
+    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
+        return
+
+    home    = fixture["teams"]["home"]["name"]
+    away    = fixture["teams"]["away"]["name"]
+    league  = fixture["league"]["name"]
+    country = fixture["league"]["country"]
+    minute  = fixture["fixture"]["status"]["elapsed"]
+    shots   = stats.get("Shots on Goal", 0)
+    total   = stats.get("Total Shots", "?")
+    corners = stats.get("Corner Kicks", "?")
+    poss    = stats.get("Ball Possession", "?")
+
+    pari      = _extract_field(ai_text, "PARI RECOMMANDÉ") or "—"
+    cote      = _extract_field(ai_text, "COTE CIBLE")      or "—"
+    confiance = _extract_field(ai_text, "CONFIANCE")       or "—"
+
+    # Extrait les arguments pour (lignes commençant par •)
+    args_lines = [
+        l.strip() for l in ai_text.splitlines()
+        if l.strip().startswith("•")
+    ]
+    args_block = "\n".join(args_lines[:3]) if args_lines else "—"
+
+    message = (
+        f"🚨 *ALERTE PARIS LIVE* 🚨\n"
+        f"\n"
+        f"⚽ *{home}* vs *{away}*\n"
+        f"🏆 {league} ({country})\n"
+        f"⏱️ Minute : *{minute}'*  |  Score : *0 – 0*\n"
+        f"\n"
+        f"📊 *Statistiques*\n"
+        f"• Tirs cadrés (total) : *{shots}*\n"
+        f"• Tirs totaux : {total}\n"
+        f"• Corners : {corners}\n"
+        f"• Possession : {poss}\n"
+        f"\n"
+        f"🤖 *Analyse IA*\n"
+        f"📌 Pari : {pari}\n"
+        f"📈 Cote cible : {cote}\n"
+        f"💪 Confiance : {confiance}\n"
+        f"\n"
+        f"🔍 Arguments :\n{args_block}"
+    )
+
+    try:
+        url  = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+        resp = requests.post(
+            url,
+            json={
+                "chat_id":    TELEGRAM_CHAT_ID,
+                "text":       message,
+                "parse_mode": "Markdown",
+            },
+            timeout=10,
+        )
+        resp.raise_for_status()
+        print(f"  {GREEN}📱 Notification Telegram envoyée{RESET}")
+    except requests.exceptions.RequestException as e:
+        print(f"  {YELLOW}[Telegram] Échec de l'envoi : {e}{RESET}")
+
+
 # ─── Logique d'alerte ─────────────────────────────────────────────────────────
 
 def check_alert_condition(fixture: dict, stats: dict) -> bool:
@@ -435,6 +504,7 @@ def display_alert(fixture: dict, stats: dict) -> None:
 
     ai_text = analyze_with_openai(fixture, f["id"])
     save_to_history(fixture, stats, ai_text)
+    send_telegram_alert(fixture, stats, ai_text)
 
 
 def display_match_summary(fixture: dict) -> str:
@@ -507,6 +577,12 @@ def main() -> None:
     else:
         print(f"  {YELLOW}⚠  OPENAI_API_KEY absent — analyse IA désactivée{RESET}")
         print(f"  {DIM}  (Ajoutez votre clé dans live-betting/.env pour activer l'IA){RESET}")
+
+    if TELEGRAM_TOKEN and TELEGRAM_CHAT_ID:
+        print(f"  {GREEN}✓ Telegram connecté — notifications activées{RESET}")
+    else:
+        print(f"  {YELLOW}⚠  Telegram absent — notifications désactivées{RESET}")
+        print(f"  {DIM}  (Ajoutez TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID dans .env){RESET}")
 
     print(f"\n  Scan toutes les {SCAN_INTERVAL // 60} min  |  Seuil : {MIN_MINUTE}'  |  Tirs cadrés min : {MIN_SHOTS_ON_TARGET}")
     print(f"  Mise par défaut : {DEFAULT_MISE:.0f} €  (modifiable via DEFAULT_MISE dans .env)")
