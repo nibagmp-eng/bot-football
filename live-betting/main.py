@@ -30,6 +30,7 @@ MIN_SHOTS_ON_TARGET = 7
 SCAN_INTERVAL       = 180  # secondes (3 min — quota gratuit 100 req/jour)
 
 HISTORY_FILE = Path(__file__).parent / "historique.csv"
+DEFAULT_MISE = float(os.getenv("DEFAULT_MISE", "10"))  # mise par défaut en euros
 
 CSV_COLUMNS = [
     "date", "heure", "competition", "pays",
@@ -38,6 +39,11 @@ CSV_COLUMNS = [
     "corners", "possession_domicile",
     "pari_recommande", "cote_cible", "confiance",
     "analyse_complete", "fixture_id",
+    # ↓ À remplir manuellement dans Excel / Google Sheets après le match
+    "resultat",       # GAGNE  /  PERDU  (laisser vide si non joué)
+    "mise",           # montant misé en € (pré-rempli avec DEFAULT_MISE)
+    "cote_utilisee",  # cote réellement prise chez le bookmaker
+    "gain_net",       # calculé auto si cote_utilisee et résultat sont remplis
 ]
 
 # ─── Couleurs console ─────────────────────────────────────────────────────────
@@ -294,6 +300,10 @@ def save_to_history(fixture: dict, stats: dict, ai_text: str) -> None:
         "confiance":           confiance,
         "analyse_complete":    ai_text.replace("\n", " | "),
         "fixture_id":          fixture_id,
+        "resultat":            "",
+        "mise":                DEFAULT_MISE,
+        "cote_utilisee":       "",
+        "gain_net":            "",
     }
 
     ensure_csv_header()
@@ -302,6 +312,76 @@ def save_to_history(fixture: dict, stats: dict, ai_text: str) -> None:
         writer.writerow(row)
 
     print(f"  {GREEN}💾 Alerte enregistrée dans {HISTORY_FILE.name}{RESET}")
+
+
+# ─── Statistiques de performance ─────────────────────────────────────────────
+
+def print_performance_stats() -> None:
+    """
+    Lit historique.csv et affiche :
+      - Nombre total d'alertes
+      - Nombre de paris notés (résultat renseigné)
+      - Taux de réussite (%)
+      - ROI (%) sur les paris avec cote_utilisee renseignée
+    """
+    if not HISTORY_FILE.exists():
+        return
+
+    rows: list[dict] = []
+    with open(HISTORY_FILE, newline="", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+
+    if not rows:
+        return
+
+    total_alertes = len(rows)
+    notes   = [r for r in rows if r.get("resultat", "").strip().upper() in ("GAGNE", "PERDU")]
+    gagnes  = [r for r in notes if r.get("resultat", "").strip().upper() == "GAGNE"]
+    perdus  = [r for r in notes if r.get("resultat", "").strip().upper() == "PERDU"]
+
+    taux = (len(gagnes) / len(notes) * 100) if notes else None
+
+    # ROI — uniquement sur les lignes avec cote_utilisee + mise renseignées
+    total_mise  = 0.0
+    total_retour = 0.0
+    for r in notes:
+        try:
+            mise  = float(r.get("mise", "") or DEFAULT_MISE)
+            cote  = float(r.get("cote_utilisee", "") or 0)
+        except ValueError:
+            continue
+        if cote <= 0:
+            continue
+        total_mise += mise
+        if r["resultat"].strip().upper() == "GAGNE":
+            total_retour += mise * cote
+
+    roi = ((total_retour - total_mise) / total_mise * 100) if total_mise > 0 else None
+
+    sep = "─" * 60
+    print(f"\n{CYAN}{BOLD}{sep}")
+    print(f"  📈  PERFORMANCES HISTORIQUES")
+    print(f"{sep}{RESET}")
+    print(f"  Alertes déclenchées  : {BOLD}{total_alertes}{RESET}")
+    print(f"  Paris notés          : {len(notes)}  ({len(gagnes)} ✅ gagnés / {len(perdus)} ❌ perdus)")
+
+    if taux is not None:
+        couleur = GREEN if taux >= 55 else (YELLOW if taux >= 40 else RED)
+        print(f"  Taux de réussite     : {couleur}{BOLD}{taux:.1f}%{RESET}")
+    else:
+        print(f"  Taux de réussite     : {DIM}— (aucun résultat saisi){RESET}")
+
+    if roi is not None:
+        couleur = GREEN if roi >= 0 else RED
+        print(f"  ROI                  : {couleur}{BOLD}{roi:+.1f}%{RESET}  {DIM}(sur {total_mise:.0f} € misés){RESET}")
+    else:
+        print(f"  ROI                  : {DIM}— (renseignez cote_utilisee dans le CSV){RESET}")
+
+    print(f"{CYAN}{BOLD}{sep}{RESET}")
+    if not notes:
+        print(f"  {DIM}→ Ouvrez historique.csv et remplissez la colonne 'resultat'")
+        print(f"    (GAGNE ou PERDU) après chaque match pour voir vos stats.{RESET}")
+    print()
 
 
 # ─── Logique d'alerte ─────────────────────────────────────────────────────────
@@ -429,7 +509,10 @@ def main() -> None:
         print(f"  {DIM}  (Ajoutez votre clé dans live-betting/.env pour activer l'IA){RESET}")
 
     print(f"\n  Scan toutes les {SCAN_INTERVAL // 60} min  |  Seuil : {MIN_MINUTE}'  |  Tirs cadrés min : {MIN_SHOTS_ON_TARGET}")
-    print(f"  Appuyez sur Ctrl+C pour arrêter.\n")
+    print(f"  Mise par défaut : {DEFAULT_MISE:.0f} €  (modifiable via DEFAULT_MISE dans .env)")
+    print(f"  Appuyez sur Ctrl+C pour arrêter.")
+
+    print_performance_stats()
 
     try:
         while True:
