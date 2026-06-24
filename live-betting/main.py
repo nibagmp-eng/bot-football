@@ -52,6 +52,7 @@ CSV_COLUMNS = [
     "analyse_complete", "fixture_id",
     # ↓ À remplir manuellement dans Excel / Google Sheets après le match
     "resultat",       # GAGNE  /  PERDU  (laisser vide si non joué)
+    "score_danger",   # score de dangerosité 1-10 calculé automatiquement
     "mise",           # montant misé en € (pré-rempli avec DEFAULT_MISE)
     "cote_utilisee",  # cote réellement prise chez le bookmaker
     "gain_net",       # calculé auto si cote_utilisee et résultat sont remplis
@@ -280,7 +281,7 @@ def ensure_csv_header() -> None:
         print(f"  {GREEN}📁 Fichier historique créé : {HISTORY_FILE.name}{RESET}")
 
 
-def save_to_history(fixture: dict, stats: dict, ai_text: str) -> None:
+def save_to_history(fixture: dict, stats: dict, ai_text: str, danger_score: float = 0.0) -> None:
     """Enregistre une alerte (+ analyse IA) dans historique.csv."""
     now        = datetime.now()
     home       = fixture["teams"]["home"]["name"]
@@ -311,6 +312,7 @@ def save_to_history(fixture: dict, stats: dict, ai_text: str) -> None:
         "confiance":           confiance,
         "analyse_complete":    ai_text.replace("\n", " | "),
         "fixture_id":          fixture_id,
+        "score_danger":        danger_score,
         "resultat":            "",
         "mise":                DEFAULT_MISE,
         "cote_utilisee":       "",
@@ -397,7 +399,10 @@ def print_performance_stats() -> None:
 
 # ─── Notifications Telegram ──────────────────────────────────────────────────
 
-def send_telegram_alert(fixture: dict, stats: dict, ai_text: str) -> None:
+def send_telegram_alert(
+    fixture: dict, stats: dict, ai_text: str,
+    danger_score: float = 0.0, danger_label: str = ""
+) -> None:
     """Envoie une notification Telegram structurée sur téléphone."""
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
         return
@@ -416,12 +421,13 @@ def send_telegram_alert(fixture: dict, stats: dict, ai_text: str) -> None:
     cote      = _extract_field(ai_text, "COTE CIBLE")      or "—"
     confiance = _extract_field(ai_text, "CONFIANCE")       or "—"
 
-    # Extrait les arguments pour (lignes commençant par •)
     args_lines = [
         l.strip() for l in ai_text.splitlines()
         if l.strip().startswith("•")
     ]
     args_block = "\n".join(args_lines[:3]) if args_lines else "—"
+
+    danger_bar = _danger_bar(danger_score)
 
     message = (
         f"🚨 *ALERTE PARIS LIVE* 🚨\n"
@@ -429,6 +435,9 @@ def send_telegram_alert(fixture: dict, stats: dict, ai_text: str) -> None:
         f"⚽ *{home}* vs *{away}*\n"
         f"🏆 {league} ({country})\n"
         f"⏱️ Minute : *{minute}'*  |  Score : *0 – 0*\n"
+        f"\n"
+        f"🌡️ *Dangerosité : {danger_score}/10  {danger_label}*\n"
+        f"{danger_bar}\n"
         f"\n"
         f"📊 *Statistiques*\n"
         f"• Tirs cadrés (total) : *{shots}*\n"
@@ -459,6 +468,48 @@ def send_telegram_alert(fixture: dict, stats: dict, ai_text: str) -> None:
         print(f"  {GREEN}📱 Notification Telegram envoyée{RESET}")
     except requests.exceptions.RequestException as e:
         print(f"  {YELLOW}[Telegram] Échec de l'envoi : {e}{RESET}")
+
+
+# ─── Score de dangerosité ────────────────────────────────────────────────────
+
+def _danger_bar(score: float) -> str:
+    """Génère une barre de progression visuelle pour Telegram (10 blocs)."""
+    filled = round(score)
+    bar = "█" * filled + "░" * (10 - filled)
+    return f"`[{bar}]`"
+
+
+def compute_danger_score(stats: dict) -> tuple[float, str, str]:
+    """
+    Calcule un score de dangerosité de 1 à 10 basé sur :
+      - Tirs cadrés  (poids 50 %)  — indicateur principal d'opportunité de but
+      - Tirs totaux  (poids 20 %)  — volume offensif global
+      - Corners      (poids 20 %)  — pression territoriale
+      - Arrêts gardien (poids 10 %)— gardien sous pression directe
+    Retourne (score, label, couleur_ansi).
+    """
+    shots_on    = int(stats.get("Shots on Goal",     0) or 0)
+    shots_total = int(stats.get("Total Shots",       0) or 0)
+    corners     = int(stats.get("Corner Kicks",      0) or 0)
+    saves       = int(stats.get("Goalkeeper Saves",  0) or 0)
+
+    pts_shots_on    = min(shots_on    / 12,  1.0) * 5.0
+    pts_shots_total = min(shots_total / 20,  1.0) * 2.0
+    pts_corners     = min(corners     / 10,  1.0) * 2.0
+    pts_saves       = min(saves       / 6,   1.0) * 1.0
+
+    score = round(min(pts_shots_on + pts_shots_total + pts_corners + pts_saves, 10.0), 1)
+
+    if score >= 8.5:
+        label, color = "🔥 EXTRÊME", RED
+    elif score >= 6.5:
+        label, color = "🔴 Élevé",   RED
+    elif score >= 4.5:
+        label, color = "🟠 Moyen",   YELLOW
+    else:
+        label, color = "🟡 Faible",  YELLOW
+
+    return score, label, color
 
 
 # ─── Logique d'alerte ─────────────────────────────────────────────────────────
@@ -495,6 +546,8 @@ def display_alert(fixture: dict, stats: dict) -> None:
     possession  = stats.get("Ball Possession", "N/A")
     corners     = stats.get("Corner Kicks", "N/A")
 
+    danger_score, danger_label, danger_color = compute_danger_score(stats)
+
     line = "═" * 60
     print(f"\n{RED}{BOLD}{line}")
     print(f"  🚨  ALERTE PARIS LIVE  🚨")
@@ -508,11 +561,12 @@ def display_alert(fixture: dict, stats: dict) -> None:
     print(f"  ⚽  Possession        : {possession}")
     print(f"  🔄  Corners           : {corners}")
     print(f"  🆔  Fixture ID        : {f['id']}")
+    print(f"  🌡️  Dangerosité       : {danger_color}{BOLD}{danger_score}/10  {danger_label}{RESET}")
     print(f"{RED}{BOLD}{line}{RESET}")
 
     ai_text = analyze_with_openai(fixture, f["id"])
-    save_to_history(fixture, stats, ai_text)
-    send_telegram_alert(fixture, stats, ai_text)
+    save_to_history(fixture, stats, ai_text, danger_score)
+    send_telegram_alert(fixture, stats, ai_text, danger_score, danger_label)
 
 
 def display_match_summary(fixture: dict) -> str:
