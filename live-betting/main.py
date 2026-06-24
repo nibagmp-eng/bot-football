@@ -614,6 +614,70 @@ def run_scan() -> None:
         print(f"\n  {RED}{BOLD}{alerts_found} alerte(s) déclenchée(s) !{RESET}")
 
 
+def run_simulation() -> None:
+    """
+    Mode simulation : injecte un faux match qui déclenche toutes les conditions
+    d'alerte et fait tourner le pipeline complet :
+      console → analyse IA → historique.csv → Telegram.
+    """
+    sep = "═" * 60
+    print(f"\n{MAGENTA}{BOLD}{sep}")
+    print(f"  🧪  MODE SIMULATION — TEST PIPELINE COMPLET")
+    print(f"{sep}{RESET}")
+    print(f"  Un faux match va déclencher une alerte réelle.")
+    print(f"  Telegram, IA et CSV seront tous sollicités.\n")
+
+    fake_fixture: dict = {
+        "fixture": {
+            "id":     999999,
+            "status": {"elapsed": 76, "long": "Second Half"},
+        },
+        "league": {
+            "id":      61,
+            "name":    "Ligue 1",
+            "country": "France",
+            "logo":    "",
+            "flag":    "",
+            "round":   "Regular Season - 34",
+        },
+        "teams": {
+            "home": {"id": 85,  "name": "Paris Saint Germain", "winner": None},
+            "away": {"id": 91,  "name": "Olympique de Marseille", "winner": None},
+        },
+        "goals": {"home": 0, "away": 0},
+        "score": {
+            "halftime":  {"home": 0, "away": 0},
+            "fulltime":  {"home": None, "away": None},
+        },
+    }
+
+    fake_stats: dict = {
+        "Shots on Goal":       9,
+        "Total Shots":        16,
+        "Ball Possession":    "54%",
+        "Corner Kicks":        7,
+        "Fouls":              18,
+        "Offsides":            3,
+        "Shots insidebox":    11,
+        "Goalkeeper Saves":    4,
+        "Passes accurate":   312,
+        "Yellow Cards":        2,
+    }
+
+    print(f"  {BOLD}Match simulé :{RESET}  PSG 0-0 Marseille (76')")
+    print(f"  Tirs cadrés  : 9  |  Tirs totaux : 16  |  Corners : 7\n")
+
+    display_alert(fake_fixture, fake_stats)
+
+    print(f"\n{MAGENTA}{BOLD}{sep}")
+    print(f"  ✅  SIMULATION TERMINÉE")
+    print(f"{sep}{RESET}")
+    print(f"  Vérifiez :")
+    print(f"  1. La console  → alerte rouge + analyse IA en violet ci-dessus")
+    print(f"  2. Telegram    → notification reçue sur votre téléphone")
+    print(f"  3. historique.csv → nouvelle ligne ajoutée (fixture_id = 999999)\n")
+
+
 def main() -> None:
     print(f"{BOLD}{CYAN}")
     print("╔══════════════════════════════════════════════════╗")
@@ -662,4 +726,8 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    if "--simulate" in sys.argv:
+        load_dotenv()
+        run_simulation()
+    else:
+        main()
