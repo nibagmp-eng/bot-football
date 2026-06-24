@@ -2,6 +2,7 @@
 """
 Live Betting Scanner - Football
 Détecte les matchs 0-0 après la 70e minute avec 7+ tirs cadrés.
+Génère une recommandation de pari IA via OpenAI lors de chaque alerte.
 """
 
 import os
@@ -15,20 +16,16 @@ load_dotenv()
 
 # ─── Configuration ────────────────────────────────────────────────────────────
 
-API_KEY = os.getenv("API_FOOTBALL_KEY", "")
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")  # Réservé pour analyse IA future
+API_KEY        = os.getenv("API_FOOTBALL_KEY", "")
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
+OPENAI_MODEL   = os.getenv("OPENAI_MODEL", "gpt-4o-mini")  # modèle économique par défaut
 
 API_BASE_URL = "https://v3.football.api-sports.io"
-HEADERS = {
-    "x-apisports-key": API_KEY
-}
+HEADERS = {"x-apisports-key": API_KEY}
 
-# Seuils d'alerte
-MIN_MINUTE = 70
+MIN_MINUTE          = 70
 MIN_SHOTS_ON_TARGET = 7
-
-# Intervalle entre chaque scan (secondes). Le plan gratuit = 100 req/jour.
-SCAN_INTERVAL = 180  # 3 minutes
+SCAN_INTERVAL       = 180  # secondes (3 min — quota gratuit 100 req/jour)
 
 # ─── Couleurs console ─────────────────────────────────────────────────────────
 
@@ -37,65 +34,211 @@ RED    = "\033[91m"
 GREEN  = "\033[92m"
 YELLOW = "\033[93m"
 CYAN   = "\033[96m"
+MAGENTA= "\033[95m"
 BOLD   = "\033[1m"
+DIM    = "\033[2m"
 
 
-# ─── Fonctions API ────────────────────────────────────────────────────────────
+# ─── Fonctions API-Football ───────────────────────────────────────────────────
 
 def get_live_fixtures() -> list[dict]:
     """Récupère tous les matchs en cours."""
     try:
-        r = requests.get(f"{API_BASE_URL}/fixtures", headers=HEADERS, params={"live": "all"}, timeout=10)
+        r = requests.get(
+            f"{API_BASE_URL}/fixtures",
+            headers=HEADERS,
+            params={"live": "all"},
+            timeout=10,
+        )
         r.raise_for_status()
-        data = r.json()
-        return data.get("response", [])
+        return r.json().get("response", [])
     except requests.exceptions.RequestException as e:
         print(f"{RED}[ERREUR] Impossible de récupérer les matchs : {e}{RESET}")
         return []
 
 
 def get_fixture_statistics(fixture_id: int) -> dict:
-    """Récupère les statistiques détaillées d'un match (tirs, possession, etc.)."""
+    """Récupère les statistiques détaillées d'un match."""
     try:
         r = requests.get(
             f"{API_BASE_URL}/fixtures/statistics",
             headers=HEADERS,
             params={"fixture": fixture_id},
-            timeout=10
+            timeout=10,
         )
         r.raise_for_status()
-        data = r.json()
-        return parse_statistics(data.get("response", []))
+        return parse_statistics(r.json().get("response", []))
     except requests.exceptions.RequestException as e:
         print(f"{YELLOW}[ATTENTION] Stats indisponibles pour le match {fixture_id} : {e}{RESET}")
         return {}
 
 
 def parse_statistics(stats_response: list) -> dict:
-    """Transforme la réponse brute en dictionnaire { clé: valeur } agrégé."""
+    """Agrège les statistiques des deux équipes en un seul dictionnaire."""
     aggregated: dict[str, int] = {}
     for team_stats in stats_response:
         for stat in team_stats.get("statistics", []):
-            key = stat["type"]
+            key   = stat["type"]
             value = stat["value"]
             if isinstance(value, (int, float)):
                 aggregated[key] = aggregated.get(key, 0) + int(value)
     return aggregated
 
 
+def get_team_statistics(stats_response: list) -> tuple[dict, dict]:
+    """Retourne les statistiques séparées (équipe domicile, équipe extérieure)."""
+    teams = []
+    for team_stats in stats_response:
+        team_data: dict = {}
+        for stat in team_stats.get("statistics", []):
+            key   = stat["type"]
+            value = stat["value"]
+            if isinstance(value, (int, float)):
+                team_data[key] = int(value)
+            elif isinstance(value, str):
+                team_data[key] = value
+        teams.append(team_data)
+    if len(teams) >= 2:
+        return teams[0], teams[1]
+    return {}, {}
+
+
+def get_fixture_stats_split(fixture_id: int) -> tuple[dict, dict]:
+    """Récupère les stats séparées par équipe (pour le prompt IA)."""
+    try:
+        r = requests.get(
+            f"{API_BASE_URL}/fixtures/statistics",
+            headers=HEADERS,
+            params={"fixture": fixture_id},
+            timeout=10,
+        )
+        r.raise_for_status()
+        return get_team_statistics(r.json().get("response", []))
+    except requests.exceptions.RequestException:
+        return {}, {}
+
+
+# ─── Module IA — Analyse OpenAI ───────────────────────────────────────────────
+
+def build_ai_prompt(fixture: dict, home_stats: dict, away_stats: dict) -> str:
+    """Construit le prompt envoyé à GPT pour analyse de pari."""
+    home    = fixture["teams"]["home"]["name"]
+    away    = fixture["teams"]["away"]["name"]
+    league  = fixture["league"]["name"]
+    country = fixture["league"]["country"]
+    minute  = fixture["fixture"]["status"]["elapsed"]
+
+    def s(team_stats: dict, key: str, default: str = "N/A") -> str:
+        val = team_stats.get(key, default)
+        return str(val) if val is not None else default
+
+    prompt = f"""Tu es un expert en analyse de paris sportifs en direct (live betting).
+
+CONTEXTE DU MATCH :
+- Compétition : {league} ({country})
+- Match : {home} (domicile) vs {away} (extérieur)
+- Minute : {minute}'
+- Score actuel : 0 - 0
+
+STATISTIQUES DU MATCH :
+                          {home:<25} {away:<25}
+Tirs cadrés :             {s(home_stats, "Shots on Goal"):<25} {s(away_stats, "Shots on Goal"):<25}
+Tirs totaux :             {s(home_stats, "Total Shots"):<25} {s(away_stats, "Total Shots"):<25}
+Possession (%) :          {s(home_stats, "Ball Possession"):<25} {s(away_stats, "Ball Possession"):<25}
+Corners :                 {s(home_stats, "Corner Kicks"):<25} {s(away_stats, "Corner Kicks"):<25}
+Fautes :                  {s(home_stats, "Fouls"):<25} {s(away_stats, "Fouls"):<25}
+Hors-jeux :               {s(home_stats, "Offsides"):<25} {s(away_stats, "Offsides"):<25}
+Tirs hors cadre :         {s(home_stats, "Shots insidebox"):<25} {s(away_stats, "Shots insidebox"):<25}
+Arrêts gardien :          {s(home_stats, "Goalkeeper Saves"):<25} {s(away_stats, "Goalkeeper Saves"):<25}
+Passes réussies :         {s(home_stats, "Passes accurate"):<25} {s(away_stats, "Passes accurate"):<25}
+Cartons jaunes :          {s(home_stats, "Yellow Cards"):<25} {s(away_stats, "Yellow Cards"):<25}
+
+MISSION :
+Analyse ces données et génère une recommandation de pari structurée en français.
+Réponds UNIQUEMENT avec ce format, sans introduction ni conclusion :
+
+📌 PARI RECOMMANDÉ : [intitulé du pari, ex. "Au moins 1 but (BTTS ou +0.5)"]
+📈 COTE CIBLE : [fourchette de cote intéressante, ex. "1.40 – 1.60"]
+💪 CONFIANCE : [Faible / Moyenne / Élevée]
+
+🔍 ARGUMENTS POUR :
+• [argument 1 basé sur les stats]
+• [argument 2]
+• [argument 3 si pertinent]
+
+⚠️ RISQUES :
+• [risque 1]
+• [risque 2 si pertinent]
+
+⏱️ TIMING : [conseil sur le moment idéal pour placer le pari]
+"""
+    return prompt
+
+
+def analyze_with_openai(fixture: dict, fixture_id: int) -> None:
+    """Appelle GPT pour générer une recommandation de pari et l'affiche."""
+    if not OPENAI_API_KEY:
+        return
+
+    try:
+        from openai import OpenAI
+    except ImportError:
+        print(f"{YELLOW}[IA] Package openai non installé. Lancez : pip install openai{RESET}")
+        return
+
+    home_stats, away_stats = get_fixture_stats_split(fixture_id)
+
+    print(f"\n  {MAGENTA}{BOLD}⚙️  Analyse IA en cours...{RESET}")
+
+    try:
+        client = OpenAI(api_key=OPENAI_API_KEY)
+        prompt = build_ai_prompt(fixture, home_stats, away_stats)
+
+        response = client.chat.completions.create(
+            model=OPENAI_MODEL,
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "Tu es un analyste de paris sportifs professionnel, "
+                        "spécialisé dans le live betting football. "
+                        "Tu analyses les statistiques en temps réel et fournis "
+                        "des recommandations précises, prudentes et argumentées. "
+                        "Tu réponds toujours en français."
+                    ),
+                },
+                {"role": "user", "content": prompt},
+            ],
+            temperature=0.4,
+            max_tokens=600,
+        )
+
+        recommendation = response.choices[0].message.content.strip()
+        ai_line = "─" * 60
+
+        print(f"\n{MAGENTA}{BOLD}{ai_line}")
+        print(f"  🤖  ANALYSE IA — {fixture['teams']['home']['name']} vs {fixture['teams']['away']['name']}")
+        print(f"{ai_line}{RESET}")
+        print(f"{MAGENTA}{recommendation}{RESET}")
+        print(f"{MAGENTA}{BOLD}{ai_line}{RESET}\n")
+
+    except Exception as e:
+        print(f"{YELLOW}[IA] Erreur lors de l'analyse : {e}{RESET}")
+
+
 # ─── Logique d'alerte ─────────────────────────────────────────────────────────
 
 def check_alert_condition(fixture: dict, stats: dict) -> bool:
     """
-    Renvoie True si toutes les conditions d'alerte sont réunies :
+    Renvoie True si :
       - Score = 0-0
-      - Minute >= 70
-      - Tirs cadrés totaux >= 7
+      - Minute >= MIN_MINUTE (70)
+      - Tirs cadrés totaux >= MIN_SHOTS_ON_TARGET (7)
     """
-    goals_home = fixture["goals"]["home"] or 0
-    goals_away = fixture["goals"]["away"] or 0
-    minute = fixture["fixture"]["status"]["elapsed"] or 0
-    shots_on_target = stats.get("Shots on Goal", 0)
+    goals_home        = fixture["goals"]["home"] or 0
+    goals_away        = fixture["goals"]["away"] or 0
+    minute            = fixture["fixture"]["status"]["elapsed"] or 0
+    shots_on_target   = stats.get("Shots on Goal", 0)
 
     return (
         goals_home == 0
@@ -106,15 +249,16 @@ def check_alert_condition(fixture: dict, stats: dict) -> bool:
 
 
 def display_alert(fixture: dict, stats: dict) -> None:
-    """Affiche une alerte formatée dans la console."""
-    f = fixture["fixture"]
-    league = fixture["league"]
-    home = fixture["teams"]["home"]["name"]
-    away = fixture["teams"]["away"]["name"]
-    minute = f["status"]["elapsed"]
-    shots_on_target = stats.get("Shots on Goal", 0)
+    """Affiche l'alerte principale puis lance l'analyse IA."""
+    f           = fixture["fixture"]
+    league      = fixture["league"]
+    home        = fixture["teams"]["home"]["name"]
+    away        = fixture["teams"]["away"]["name"]
+    minute      = f["status"]["elapsed"]
+    shots_on    = stats.get("Shots on Goal", 0)
     shots_total = stats.get("Total Shots", "N/A")
-    possession_home = stats.get("Ball Possession", "N/A")
+    possession  = stats.get("Ball Possession", "N/A")
+    corners     = stats.get("Corner Kicks", "N/A")
 
     line = "═" * 60
     print(f"\n{RED}{BOLD}{line}")
@@ -122,34 +266,34 @@ def display_alert(fixture: dict, stats: dict) -> None:
     print(f"{line}{RESET}")
     print(f"  {BOLD}{home}  vs  {away}{RESET}")
     print(f"  🏆  {league['name']}  ({league['country']})")
-    print(f"  ⏱️   Minute : {BOLD}{minute}'{RESET}")
-    print(f"  🎯  Score  : {BOLD}0 - 0{RESET}")
-    print(f"  📊  Tirs cadrés (total) : {BOLD}{GREEN}{shots_on_target}{RESET}")
-    print(f"  📊  Tirs totaux         : {shots_total}")
-    print(f"  ⚽  Possession          : {possession_home}")
-    print(f"  🆔  Fixture ID : {f['id']}")
-    print(f"{RED}{BOLD}{line}{RESET}\n")
+    print(f"  ⏱️   Minute          : {BOLD}{minute}'{RESET}")
+    print(f"  🎯  Score            : {BOLD}0 - 0{RESET}")
+    print(f"  📊  Tirs cadrés      : {BOLD}{GREEN}{shots_on}{RESET}")
+    print(f"  📊  Tirs totaux      : {shots_total}")
+    print(f"  ⚽  Possession        : {possession}")
+    print(f"  🔄  Corners           : {corners}")
+    print(f"  🆔  Fixture ID        : {f['id']}")
+    print(f"{RED}{BOLD}{line}{RESET}")
+
+    analyze_with_openai(fixture, f["id"])
 
 
 def display_match_summary(fixture: dict) -> str:
-    """Retourne une ligne résumé pour les logs de scan."""
-    home = fixture["teams"]["home"]["name"]
-    away = fixture["teams"]["away"]["name"]
+    home   = fixture["teams"]["home"]["name"]
+    away   = fixture["teams"]["away"]["name"]
     minute = fixture["fixture"]["status"]["elapsed"]
-    gh = fixture["goals"]["home"]
-    ga = fixture["goals"]["away"]
+    gh     = fixture["goals"]["home"]
+    ga     = fixture["goals"]["away"]
     return f"{home} {gh}-{ga} {away} ({minute}')"
 
 
 # ─── Boucle principale ────────────────────────────────────────────────────────
 
 def run_scan() -> None:
-    """Un cycle complet de scan sur tous les matchs en direct."""
     now = datetime.now().strftime("%H:%M:%S")
     print(f"\n{CYAN}[{now}] Scan des matchs en direct...{RESET}")
 
     fixtures = get_live_fixtures()
-
     if not fixtures:
         print(f"{YELLOW}  Aucun match en direct détecté.{RESET}")
         return
@@ -158,23 +302,26 @@ def run_scan() -> None:
 
     alerts_found = 0
     for fixture in fixtures:
-        summary = display_match_summary(fixture)
-        minute = fixture["fixture"]["status"]["elapsed"] or 0
+        summary    = display_match_summary(fixture)
+        minute     = fixture["fixture"]["status"]["elapsed"] or 0
         goals_home = fixture["goals"]["home"] or 0
         goals_away = fixture["goals"]["away"] or 0
 
-        # Pré-filtre pour éviter les appels API inutiles
         if goals_home == 0 and goals_away == 0 and minute >= MIN_MINUTE:
-            stats = get_fixture_statistics(fixture["fixture"]["id"])
-            shots = stats.get("Shots on Goal", 0)
-            marker = f"{RED}[ALERTE 🚨]{RESET}" if shots >= MIN_SHOTS_ON_TARGET else f"{YELLOW}[suivi]{RESET}"
+            stats  = get_fixture_statistics(fixture["fixture"]["id"])
+            shots  = stats.get("Shots on Goal", 0)
+            marker = (
+                f"{RED}[ALERTE 🚨]{RESET}"
+                if shots >= MIN_SHOTS_ON_TARGET
+                else f"{YELLOW}[suivi]{RESET}"
+            )
             print(f"    {marker}  {summary}  — Tirs cadrés: {shots}")
 
             if check_alert_condition(fixture, stats):
                 display_alert(fixture, stats)
                 alerts_found += 1
         else:
-            print(f"    {GREEN}[ok]{RESET}  {summary}")
+            print(f"    {GREEN}[ok]{RESET}  {DIM}{summary}{RESET}")
 
     if alerts_found == 0:
         print(f"  {GREEN}Aucune alerte déclenchée ce cycle.{RESET}")
@@ -184,30 +331,34 @@ def run_scan() -> None:
 
 def main() -> None:
     print(f"{BOLD}{CYAN}")
-    print("╔══════════════════════════════════════════════╗")
-    print("║      LIVE BETTING SCANNER — FOOTBALL         ║")
-    print("║  Alerte : 0-0 après 70'  +  7 tirs cadrés   ║")
-    print("╚══════════════════════════════════════════════╝")
+    print("╔══════════════════════════════════════════════════╗")
+    print("║      LIVE BETTING SCANNER — FOOTBALL             ║")
+    print("║  Alerte : 0-0 après 70'  +  7 tirs cadrés       ║")
+    print("║  Analyse IA : OpenAI GPT                         ║")
+    print("╚══════════════════════════════════════════════════╝")
     print(RESET)
 
     if not API_KEY:
         print(f"{RED}{BOLD}[ERREUR] Clé API_FOOTBALL_KEY manquante dans .env{RESET}")
-        print("  → Copiez .env.example vers .env et renseignez votre clé API-Football.")
+        print("  → Ouvrez le fichier live-betting/.env et renseignez votre clé.")
         sys.exit(1)
 
-    if not OPENAI_API_KEY:
-        print(f"{YELLOW}[INFO] OPENAI_API_KEY absent — analyse IA désactivée.{RESET}")
+    if OPENAI_API_KEY:
+        print(f"  {GREEN}✓ OpenAI connecté — modèle : {OPENAI_MODEL}{RESET}")
+    else:
+        print(f"  {YELLOW}⚠  OPENAI_API_KEY absent — analyse IA désactivée{RESET}")
+        print(f"  {DIM}  (Ajoutez votre clé dans live-betting/.env pour activer l'IA){RESET}")
 
-    print(f"  Scan toutes les {SCAN_INTERVAL // 60} min  |  Seuil : {MIN_MINUTE}'  |  Tirs cadrés min : {MIN_SHOTS_ON_TARGET}")
+    print(f"\n  Scan toutes les {SCAN_INTERVAL // 60} min  |  Seuil : {MIN_MINUTE}'  |  Tirs cadrés min : {MIN_SHOTS_ON_TARGET}")
     print(f"  Appuyez sur Ctrl+C pour arrêter.\n")
 
     try:
         while True:
             run_scan()
-            print(f"  Prochain scan dans {SCAN_INTERVAL // 60} minute(s)...")
+            print(f"\n  {DIM}Prochain scan dans {SCAN_INTERVAL // 60} minute(s)...{RESET}")
             time.sleep(SCAN_INTERVAL)
     except KeyboardInterrupt:
-        print(f"\n{CYAN}Scanner arrêté.{RESET}")
+        print(f"\n{CYAN}Scanner arrêté proprement.{RESET}")
 
 
 if __name__ == "__main__":
