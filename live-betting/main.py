@@ -35,6 +35,14 @@ SCAN_INTERVAL       = 180  # secondes (3 min — quota gratuit 100 req/jour)
 HISTORY_FILE = Path(__file__).parent / "historique.csv"
 DEFAULT_MISE = float(os.getenv("DEFAULT_MISE", "10"))  # mise par défaut en euros
 
+# Filtre ligues : liste séparée par virgules, vide = toutes les ligues
+# Ex: LEAGUES_FILTER=Premier League,Ligue 1,LaLiga,Bundesliga,Serie A
+_raw_filter = os.getenv("LEAGUES_FILTER", "")
+LEAGUES_FILTER: list[str] = (
+    [l.strip() for l in _raw_filter.split(",") if l.strip()]
+    if _raw_filter.strip() else []
+)
+
 CSV_COLUMNS = [
     "date", "heure", "competition", "pays",
     "equipe_domicile", "equipe_exterieur",
@@ -518,16 +526,64 @@ def display_match_summary(fixture: dict) -> str:
 
 # ─── Boucle principale ────────────────────────────────────────────────────────
 
+def _send_telegram_startup_test() -> None:
+    """Envoie un message de confirmation Telegram au démarrage du scanner."""
+    leagues_txt = ", ".join(LEAGUES_FILTER) if LEAGUES_FILTER else "toutes les ligues"
+    message = (
+        f"✅ *Live Betting Scanner démarré*\n"
+        f"\n"
+        f"🔍 Conditions d'alerte :\n"
+        f"• Score 0-0 après {MIN_MINUTE}'\n"
+        f"• Tirs cadrés ≥ {MIN_SHOTS_ON_TARGET}\n"
+        f"\n"
+        f"🏆 Ligues surveillées : {leagues_txt}\n"
+        f"⏱️ Scan toutes les {SCAN_INTERVAL // 60} min\n"
+        f"\n"
+        f"_Les alertes arriveront ici automatiquement._"
+    )
+    try:
+        url  = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+        resp = requests.post(
+            url,
+            json={"chat_id": TELEGRAM_CHAT_ID, "text": message, "parse_mode": "Markdown"},
+            timeout=10,
+        )
+        resp.raise_for_status()
+        print(f"  {GREEN}📱 Message de test Telegram envoyé — vérifiez votre téléphone !{RESET}")
+    except requests.exceptions.RequestException as e:
+        print(f"  {YELLOW}[Telegram] Échec du test de démarrage : {e}{RESET}")
+
+
+def is_league_allowed(fixture: dict) -> bool:
+    """Renvoie True si la compétition est dans LEAGUES_FILTER (ou si le filtre est vide)."""
+    if not LEAGUES_FILTER:
+        return True
+    league_name = fixture["league"]["name"]
+    return any(f.lower() in league_name.lower() for f in LEAGUES_FILTER)
+
+
 def run_scan() -> None:
     now = datetime.now().strftime("%H:%M:%S")
     print(f"\n{CYAN}[{now}] Scan des matchs en direct...{RESET}")
 
-    fixtures = get_live_fixtures()
-    if not fixtures:
+    all_fixtures = get_live_fixtures()
+    if not all_fixtures:
         print(f"{YELLOW}  Aucun match en direct détecté.{RESET}")
         return
 
-    print(f"  {len(fixtures)} match(s) en cours :")
+    fixtures = [f for f in all_fixtures if is_league_allowed(f)]
+    skipped  = len(all_fixtures) - len(fixtures)
+
+    if LEAGUES_FILTER:
+        print(f"  {len(all_fixtures)} match(s) total — "
+              f"{BOLD}{len(fixtures)}{RESET} dans les ligues filtrées"
+              f"{DIM} ({skipped} ignorés){RESET}")
+    else:
+        print(f"  {len(fixtures)} match(s) en cours :")
+
+    if not fixtures:
+        print(f"{YELLOW}  Aucun match dans les ligues filtrées ce cycle.{RESET}")
+        return
 
     alerts_found = 0
     for fixture in fixtures:
@@ -580,9 +636,15 @@ def main() -> None:
 
     if TELEGRAM_TOKEN and TELEGRAM_CHAT_ID:
         print(f"  {GREEN}✓ Telegram connecté — notifications activées{RESET}")
+        _send_telegram_startup_test()
     else:
         print(f"  {YELLOW}⚠  Telegram absent — notifications désactivées{RESET}")
         print(f"  {DIM}  (Ajoutez TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID dans .env){RESET}")
+
+    if LEAGUES_FILTER:
+        print(f"  {GREEN}✓ Filtre ligues actif :{RESET} {', '.join(LEAGUES_FILTER)}")
+    else:
+        print(f"  {DIM}  Filtre ligues : toutes (définir LEAGUES_FILTER dans .env pour filtrer){RESET}")
 
     print(f"\n  Scan toutes les {SCAN_INTERVAL // 60} min  |  Seuil : {MIN_MINUTE}'  |  Tirs cadrés min : {MIN_SHOTS_ON_TARGET}")
     print(f"  Mise par défaut : {DEFAULT_MISE:.0f} €  (modifiable via DEFAULT_MISE dans .env)")
