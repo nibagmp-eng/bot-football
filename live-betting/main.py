@@ -5,11 +5,13 @@ Détecte les matchs 0-0 après la 70e minute avec 7+ tirs cadrés.
 Génère une recommandation de pari IA via OpenAI lors de chaque alerte.
 """
 
+import csv
 import os
 import sys
 import time
 import requests
 from datetime import datetime
+from pathlib import Path
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -26,6 +28,17 @@ HEADERS = {"x-apisports-key": API_KEY}
 MIN_MINUTE          = 70
 MIN_SHOTS_ON_TARGET = 7
 SCAN_INTERVAL       = 180  # secondes (3 min — quota gratuit 100 req/jour)
+
+HISTORY_FILE = Path(__file__).parent / "historique.csv"
+
+CSV_COLUMNS = [
+    "date", "heure", "competition", "pays",
+    "equipe_domicile", "equipe_exterieur",
+    "minute", "tirs_cadres_total", "tirs_totaux",
+    "corners", "possession_domicile",
+    "pari_recommande", "cote_cible", "confiance",
+    "analyse_complete", "fixture_id",
+]
 
 # ─── Couleurs console ─────────────────────────────────────────────────────────
 
@@ -175,16 +188,16 @@ Réponds UNIQUEMENT avec ce format, sans introduction ni conclusion :
     return prompt
 
 
-def analyze_with_openai(fixture: dict, fixture_id: int) -> None:
-    """Appelle GPT pour générer une recommandation de pari et l'affiche."""
+def analyze_with_openai(fixture: dict, fixture_id: int) -> str:
+    """Appelle GPT pour générer une recommandation de pari, l'affiche et la retourne."""
     if not OPENAI_API_KEY:
-        return
+        return ""
 
     try:
         from openai import OpenAI
     except ImportError:
         print(f"{YELLOW}[IA] Package openai non installé. Lancez : pip install openai{RESET}")
-        return
+        return ""
 
     home_stats, away_stats = get_fixture_stats_split(fixture_id)
 
@@ -222,8 +235,73 @@ def analyze_with_openai(fixture: dict, fixture_id: int) -> None:
         print(f"{MAGENTA}{recommendation}{RESET}")
         print(f"{MAGENTA}{BOLD}{ai_line}{RESET}\n")
 
+        return recommendation
+
     except Exception as e:
         print(f"{YELLOW}[IA] Erreur lors de l'analyse : {e}{RESET}")
+        return ""
+
+
+# ─── Historique CSV ───────────────────────────────────────────────────────────
+
+def _extract_field(text: str, label: str) -> str:
+    """Extrait la valeur d'une ligne "LABEL : valeur" dans le texte IA."""
+    for line in text.splitlines():
+        if label.lower() in line.lower():
+            parts = line.split(":", 1)
+            if len(parts) == 2:
+                return parts[1].strip()
+    return ""
+
+
+def ensure_csv_header() -> None:
+    """Crée le fichier CSV avec l'en-tête si il n'existe pas encore."""
+    if not HISTORY_FILE.exists():
+        with open(HISTORY_FILE, "w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=CSV_COLUMNS)
+            writer.writeheader()
+        print(f"  {GREEN}📁 Fichier historique créé : {HISTORY_FILE.name}{RESET}")
+
+
+def save_to_history(fixture: dict, stats: dict, ai_text: str) -> None:
+    """Enregistre une alerte (+ analyse IA) dans historique.csv."""
+    now        = datetime.now()
+    home       = fixture["teams"]["home"]["name"]
+    away       = fixture["teams"]["away"]["name"]
+    league     = fixture["league"]["name"]
+    country    = fixture["league"]["country"]
+    minute     = fixture["fixture"]["status"]["elapsed"]
+    fixture_id = fixture["fixture"]["id"]
+
+    pari      = _extract_field(ai_text, "PARI RECOMMANDÉ")
+    cote      = _extract_field(ai_text, "COTE CIBLE")
+    confiance = _extract_field(ai_text, "CONFIANCE")
+
+    row = {
+        "date":                now.strftime("%Y-%m-%d"),
+        "heure":               now.strftime("%H:%M"),
+        "competition":         league,
+        "pays":                country,
+        "equipe_domicile":     home,
+        "equipe_exterieur":    away,
+        "minute":              minute,
+        "tirs_cadres_total":   stats.get("Shots on Goal", ""),
+        "tirs_totaux":         stats.get("Total Shots", ""),
+        "corners":             stats.get("Corner Kicks", ""),
+        "possession_domicile": stats.get("Ball Possession", ""),
+        "pari_recommande":     pari,
+        "cote_cible":          cote,
+        "confiance":           confiance,
+        "analyse_complete":    ai_text.replace("\n", " | "),
+        "fixture_id":          fixture_id,
+    }
+
+    ensure_csv_header()
+    with open(HISTORY_FILE, "a", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=CSV_COLUMNS)
+        writer.writerow(row)
+
+    print(f"  {GREEN}💾 Alerte enregistrée dans {HISTORY_FILE.name}{RESET}")
 
 
 # ─── Logique d'alerte ─────────────────────────────────────────────────────────
@@ -249,7 +327,7 @@ def check_alert_condition(fixture: dict, stats: dict) -> bool:
 
 
 def display_alert(fixture: dict, stats: dict) -> None:
-    """Affiche l'alerte principale puis lance l'analyse IA."""
+    """Affiche l'alerte principale, lance l'analyse IA et sauvegarde dans le CSV."""
     f           = fixture["fixture"]
     league      = fixture["league"]
     home        = fixture["teams"]["home"]["name"]
@@ -275,7 +353,8 @@ def display_alert(fixture: dict, stats: dict) -> None:
     print(f"  🆔  Fixture ID        : {f['id']}")
     print(f"{RED}{BOLD}{line}{RESET}")
 
-    analyze_with_openai(fixture, f["id"])
+    ai_text = analyze_with_openai(fixture, f["id"])
+    save_to_history(fixture, stats, ai_text)
 
 
 def display_match_summary(fixture: dict) -> str:
