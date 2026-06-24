@@ -47,3 +47,14 @@ Thumbs.db
 # Replit
 .cache/
 .local/
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.pythonlibs/
+.venv/
+*.egg-info/
+
+# Secrets
+live-betting/.env
