@@ -65,3 +65,6 @@ live-betting/historique.csv
 
 # Logs
 *.log
+
+# Script de push temporaire (contient des credentials)
+push.sh
