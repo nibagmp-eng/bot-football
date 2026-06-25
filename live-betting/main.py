@@ -991,8 +991,9 @@ def send_telegram_live_alert(
 def _extract_section(text: str, section: str) -> str:
     """
     Extrait le contenu entre ## section et le prochain ## ou fin de texte.
-    Retourne les lignes de marchés (sans l'en-tête ## lui-même).
+    Filtre les lignes contenant des données manquantes ou parasites.
     """
+    NOISE = ("n/a", "aucun", "non disponible", "non publiée", "insuffisant")
     lines    = text.splitlines()
     in_block = False
     result:  list[str] = []
@@ -1004,7 +1005,7 @@ def _extract_section(text: str, section: str) -> str:
         if in_block:
             if stripped.startswith("## "):
                 break
-            if stripped:
+            if stripped and not any(n in stripped.lower() for n in NOISE):
                 result.append(stripped)
     return "\n".join(result)
 
@@ -1014,11 +1015,23 @@ def _extract_top3(text: str) -> str:
     return _extract_section(text, "TOP 3")
 
 
+def _min_stars_in_top3(top3_text: str) -> int:
+    """
+    Retourne le nombre minimum d'étoiles parmi les picks du Top 3.
+    ★★★★★ → 5, ★★★★ → 4, sinon → 0.
+    """
+    import re
+    stars = re.findall(r"(★+)", top3_text)
+    counts = [len(s) for s in stars]
+    return min(counts) if counts else 0
+
+
 def send_telegram_prematch(fixture: dict, ai_text: str) -> None:
     """
-    Envoie 2 messages Telegram structurés pour l'analyse pré-match.
-    Message 1 : Marchés Résultats + Buteurs
-    Message 2 : Marchés Tirs + Mi-temps + Timing + Top 3 Picks
+    Envoie 2 messages Telegram compacts pour l'analyse pré-match.
+    Filtre : envoi uniquement si au moins 1 pick ≥ ★★★★ dans le Top 3.
+    Message 1 : Top 3 Picks + Marchés Résultats + Buteurs
+    Message 2 : Marchés Tirs + Mi-temps + Timing
     """
     home    = fixture["teams"]["home"]["name"]
     away    = fixture["teams"]["away"]["name"]
@@ -1032,42 +1045,39 @@ def send_telegram_prematch(fixture: dict, ai_text: str) -> None:
     except Exception:
         ko_str = ko_raw[11:16] if len(ko_raw) >= 16 else "?"
 
-    header = (
-        f"📋 *ANALYSE PRÉ-MATCH*\n"
-        f"⚽ *{home}* vs *{away}*\n"
-        f"🏆 {league} ({country})  |  ⏰ *{ko_str}*\n"
-        f"{'─' * 32}\n"
-    )
+    # ── Filtre de confiance ───────────────────────────────────────────────────
+    top3 = _extract_top3(ai_text)
+    if _min_stars_in_top3(top3) < 4:
+        print(f"  {YELLOW}⏭️  Pré-match ignoré (picks < ★★★★) : {home} vs {away}{RESET}")
+        return
 
-    # ── Message 1 : Résultats + Buteurs ──────────────────────────────────────
-    resultats = _extract_section(ai_text, "RÉSULTATS") or "_Données insuffisantes_"
-    buteurs   = _extract_section(ai_text, "BUTEURS")   or "_Données insuffisantes_"
+    header = f"📋 *{home} vs {away}*  ⏰ {ko_str}\n🏆 {league} ({country})\n{'─' * 30}\n"
+
+    # ── Message 1 : Top 3 en priorité + Résultats + Buteurs ──────────────────
+    resultats = _extract_section(ai_text, "RÉSULTATS") or "_—_"
+    buteurs   = _extract_section(ai_text, "BUTEURS")   or "_—_"
 
     msg1 = (
         f"{header}"
-        f"\n🏆 *MARCHÉS RÉSULTATS*\n"
-        f"{resultats}\n"
-        f"\n⚽ *MARCHÉS BUTEURS*\n"
-        f"{buteurs}"
+        f"🏆 *TOP 3 PICKS*\n{top3}\n"
+        f"{'─' * 30}\n"
+        f"📊 *RÉSULTATS*\n{resultats}\n"
+        f"{'─' * 30}\n"
+        f"⚽ *BUTEURS*\n{buteurs}"
     )
 
-    # ── Message 2 : Tirs + Mi-temps + Timing + Top picks ─────────────────────
-    tirs     = _extract_section(ai_text, "TIRS")    or "_Données insuffisantes_"
-    mitemps  = _extract_section(ai_text, "MI-TEMPS") or "_Données insuffisantes_"
-    timing   = _extract_section(ai_text, "TIMING")  or "_Données insuffisantes_"
-    top3     = _extract_top3(ai_text)               or "_Voir détails ci-dessus_"
+    # ── Message 2 : Tirs + Mi-temps + Timing ─────────────────────────────────
+    tirs    = _extract_section(ai_text, "TIRS")     or "_—_"
+    mitemps = _extract_section(ai_text, "MI-TEMPS") or "_—_"
+    timing  = _extract_section(ai_text, "TIMING")   or "_—_"
 
     msg2 = (
         f"{header}"
-        f"\n🎯 *MARCHÉS TIRS*\n"
-        f"{tirs}\n"
-        f"\n🕐 *MARCHÉS MI-TEMPS*\n"
-        f"{mitemps}\n"
-        f"\n⏱️ *MARCHÉS TIMING*\n"
-        f"{timing}\n"
-        f"\n{'─' * 32}\n"
-        f"🏆 *TOP 3 PICKS DU MATCH*\n"
-        f"{top3}"
+        f"🎯 *TIRS*\n{tirs}\n"
+        f"{'─' * 30}\n"
+        f"🕐 *MI-TEMPS*\n{mitemps}\n"
+        f"{'─' * 30}\n"
+        f"⏱️ *TIMING*\n{timing}"
     )
 
     sent = 0
@@ -1077,6 +1087,8 @@ def send_telegram_prematch(fixture: dict, ai_text: str) -> None:
 
     if sent > 0:
         print(f"  {GREEN}📱 Bulletin pré-match Telegram ({sent}/2 msgs) : {home} vs {away}{RESET}")
+    else:
+        print(f"  {YELLOW}⚠️  Aucun message envoyé pour {home} vs {away}{RESET}")
 
 
 def send_telegram_startup() -> None:
