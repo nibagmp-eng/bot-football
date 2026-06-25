@@ -1,0 +1,8 @@
+uploads = []
+generated = []
+
+[[outputs]]
+id = "5NI87NM6Rwj_KFI8UTQyp"
+uri = "file://ARCHITECTURE.md"
+type = "text"
+title = "ARCHITECTURE.md — Guide de déploiement"
