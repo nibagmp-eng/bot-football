@@ -58,3 +58,10 @@ __pycache__/
 
 # Secrets
 live-betting/.env
+.env
+
+# Historique CSV (données personnelles, ne pas versionner)
+live-betting/historique.csv
+
+# Logs
+*.log
