@@ -189,13 +189,186 @@ def get_team_season_stats(team_id: int, league_id: int, season: int) -> dict:
     return {}
 
 
-def get_head_to_head(home_id: int, away_id: int, last: int = 5) -> list[dict]:
+def get_head_to_head(home_id: int, away_id: int, last: int = 10) -> list[dict]:
     """Retourne les N derniers H2H entre deux équipes."""
     resp = _api_get("/fixtures/headtohead", {
         "h2h":  f"{home_id}-{away_id}",
         "last": last,
     })
     return resp if isinstance(resp, list) else []
+
+
+def get_league_topscorers(league_id: int, season: int) -> list[dict]:
+    """Retourne les top buteurs/passeurs de la ligue (1 seul appel API)."""
+    resp = _api_get("/players/topscorers", {"league": league_id, "season": season})
+    return resp if isinstance(resp, list) else []
+
+
+def get_fixture_injuries(fixture_id: int) -> list[dict]:
+    """Retourne les blessés et suspendus pour ce match (si disponibles)."""
+    resp = _api_get("/injuries", {"fixture": fixture_id})
+    return resp if isinstance(resp, list) else []
+
+
+def get_fixture_lineups(fixture_id: int) -> list[dict]:
+    """Retourne les compos (publiées ~1h avant le KO, vide avant)."""
+    resp = _api_get("/fixtures/lineups", {"fixture": fixture_id})
+    return resp if isinstance(resp, list) else []
+
+
+def extract_season_metrics(ts: dict) -> dict:
+    """
+    Extrait les métriques clés depuis la réponse /teams/statistics.
+    Retourne un dict plat utilisable dans le prompt IA.
+    """
+    def nav(*keys: str, default: str = "N/A") -> str:
+        node: dict | None = ts
+        for k in keys:
+            if not isinstance(node, dict):
+                return default
+            node = node.get(k)  # type: ignore
+        return str(node) if node is not None else default
+
+    # Répartition temporelle des buts marqués (xG prédictif)
+    timing_raw = ts.get("goals", {}).get("for", {}).get("minute", {})
+    timing_lines: list[str] = []
+    for period in ["0-15", "16-30", "31-45", "46-60", "61-75", "76-90", "91-105"]:
+        pct = timing_raw.get(period, {}).get("percentage") if timing_raw.get(period) else None
+        total = timing_raw.get(period, {}).get("total", 0) if timing_raw.get(period) else 0
+        if pct and total:
+            timing_lines.append(f"  {period}' : {total} buts ({pct})")
+
+    return {
+        "avg_goals_for":      nav("goals", "for",     "average", "total"),
+        "avg_goals_against":  nav("goals", "against", "average", "total"),
+        "avg_goals_for_home": nav("goals", "for",     "average", "home"),
+        "avg_goals_for_away": nav("goals", "for",     "average", "away"),
+        "avg_shots_total":    nav("shots", "total",   "average", "total"),
+        "avg_shots_on":       nav("shots", "on",      "average", "total"),
+        "avg_corners":        nav("cards", "yellow", "total"),   # approx
+        "clean_sheet_total":  nav("clean_sheet", "total"),
+        "clean_sheet_pct":    nav("clean_sheet", "total"),
+        "failed_to_score":    nav("failed_to_score", "total"),
+        "form":               nav("form"),
+        "biggest_win_home":   nav("biggest", "wins",  "home"),
+        "biggest_win_away":   nav("biggest", "wins",  "away"),
+        "total_matches":      nav("fixtures", "played", "total"),
+        "wins_total":         nav("fixtures", "wins",   "total"),
+        "draws_total":        nav("fixtures", "draws",  "total"),
+        "loses_total":        nav("fixtures", "loses",  "total"),
+        "btts_pct":           nav("goals", "for", "total", "total"),  # will compute in prompt
+        "goal_timing":        "\n".join(timing_lines) if timing_lines else "  N/A",
+    }
+
+
+def analyze_h2h_patterns(matches: list[dict], home_id: int, away_id: int) -> dict:
+    """
+    Calcule les patterns statistiques sur les N derniers H2H.
+    Retourne un dict avec les taux clés.
+    """
+    if not matches:
+        return {}
+
+    total = len(matches)
+    home_wins = draws = away_wins = 0
+    btts_count = over25_count = 0
+    total_goals = 0
+    first_half_goals = 0
+    results_lines: list[str] = []
+
+    for m in matches:
+        gh  = m["goals"].get("home") or 0
+        ga  = m["goals"].get("away") or 0
+        th  = m["teams"]["home"].get("id")
+        ta  = m["teams"]["away"].get("id")
+        date = m["fixture"].get("date", "")[:10]
+        th_name = m["teams"]["home"]["name"]
+        ta_name = m["teams"]["away"]["name"]
+
+        results_lines.append(f"  {date}  {th_name} {gh}-{ga} {ta_name}")
+
+        total_goals += gh + ga
+        if gh > 0 and ga > 0:
+            btts_count += 1
+        if gh + ga > 2:
+            over25_count += 1
+
+        # Score à la mi-temps (si dispo)
+        ht_h = (m.get("score", {}).get("halftime", {}) or {}).get("home") or 0
+        ht_a = (m.get("score", {}).get("halftime", {}) or {}).get("away") or 0
+        first_half_goals += ht_h + ht_a
+
+        # Résultat du point de vue du home_id actuel
+        if th == home_id:
+            if gh > ga:   home_wins += 1
+            elif gh == ga: draws += 1
+            else:          away_wins += 1
+        elif ta == home_id:
+            if ga > gh:   home_wins += 1
+            elif gh == ga: draws += 1
+            else:          away_wins += 1
+
+    avg_goals = round(total_goals / total, 2)
+    avg_fh    = round(first_half_goals / total, 2)
+
+    return {
+        "total":          total,
+        "home_wins":      home_wins,
+        "draws":          draws,
+        "away_wins":      away_wins,
+        "btts_pct":       round(btts_count / total * 100),
+        "over25_pct":     round(over25_count / total * 100),
+        "avg_goals":      avg_goals,
+        "avg_fh_goals":   avg_fh,
+        "results_block":  "\n".join(results_lines[:10]),
+    }
+
+
+def format_top_scorers(topscorers: list[dict], team_id: int, max_players: int = 4) -> str:
+    """Filtre les top scorers d'une équipe et les formate pour le prompt."""
+    players: list[tuple[str, int, int]] = []
+    for entry in topscorers:
+        stats = entry.get("statistics", [{}])[0]
+        if stats.get("team", {}).get("id") == team_id:
+            name   = entry.get("player", {}).get("name", "?")
+            goals  = stats.get("goals", {}).get("total") or 0
+            assists = stats.get("goals", {}).get("assists") or 0
+            players.append((name, goals, assists))
+    players.sort(key=lambda x: x[1], reverse=True)
+    if not players:
+        return "  Aucun joueur trouvé dans le top scorers de la ligue."
+    return "\n".join(
+        f"  {n}: {g} buts, {a} passes déc."
+        for n, g, a in players[:max_players]
+    )
+
+
+def format_injuries(injuries: list[dict], team_id: int) -> str:
+    """Formate la liste des blessés/suspendus pour une équipe."""
+    team_injuries = [
+        i for i in injuries
+        if i.get("team", {}).get("id") == team_id
+    ]
+    if not team_injuries:
+        return "  Aucun absent signalé."
+    lines = []
+    for i in team_injuries[:5]:
+        name   = i.get("player", {}).get("name", "?")
+        reason = i.get("player", {}).get("reason", "?")
+        lines.append(f"  ⛔ {name} ({reason})")
+    return "\n".join(lines)
+
+
+def format_lineups(lineups: list[dict], team_id: int) -> str:
+    """Formate la compo probable si disponible."""
+    for lineup in lineups:
+        if lineup.get("team", {}).get("id") == team_id:
+            formation = lineup.get("formation", "?")
+            starters  = lineup.get("startXI", [])
+            names = [p.get("player", {}).get("name", "?") for p in starters]
+            if names:
+                return f"  Formation : {formation}\n  " + ", ".join(names)
+    return "  Compo non encore publiée."
 
 
 # ─── Score de dangerosité ─────────────────────────────────────────────────────
@@ -370,79 +543,148 @@ def _extract_season_avg(team_stats: dict, key_path: list[str], default: str = "N
 
 def build_prematch_prompt(
     fixture: dict,
-    home_team_stats: dict,
-    away_team_stats: dict,
-    h2h: list[dict],
+    home_metrics: dict,
+    away_metrics: dict,
+    h2h_patterns: dict,
+    scorers_home_txt: str,
+    scorers_away_txt: str,
+    injuries_home_txt: str,
+    injuries_away_txt: str,
+    lineup_home_txt: str,
+    lineup_away_txt: str,
 ) -> str:
     home    = fixture["teams"]["home"]["name"]
     away    = fixture["teams"]["away"]["name"]
     league  = fixture["league"]["name"]
     country = fixture["league"]["country"]
-    ko_time = fixture["fixture"].get("date", "")
+    ko_raw  = fixture["fixture"].get("date", "")
 
-    def avg(ts: dict, path: list[str]) -> str:
-        return _extract_season_avg(ts, path)
+    h = home_metrics
+    a = away_metrics
+    p = h2h_patterns
 
-    def h2h_summary(matches: list[dict]) -> str:
-        lines: list[str] = []
-        for m in matches[:5]:
-            th = m["teams"]["home"]["name"]
-            ta = m["teams"]["away"]["name"]
-            gh = m["goals"]["home"]
-            ga = m["goals"]["away"]
-            date = m["fixture"]["date"][:10] if m["fixture"].get("date") else "?"
-            lines.append(f"  {date}  {th} {gh}-{ga} {ta}")
-        return "\n".join(lines) if lines else "  Aucun historique disponible"
+    h2h_block = p.get("results_block", "  Aucun historique disponible")
+    h2h_stats = (
+        f"  {p.get('total', 0)} matchs analysés : "
+        f"{p.get('home_wins', 0)}V {p.get('draws', 0)}N {p.get('away_wins', 0)}D (point de vue {home})\n"
+        f"  BTTS : {p.get('btts_pct', 'N/A')}%  |  Over 2.5 : {p.get('over25_pct', 'N/A')}%\n"
+        f"  Moy. buts/match : {p.get('avg_goals', 'N/A')}  |  Moy. buts 1ère MT : {p.get('avg_fh_goals', 'N/A')}"
+    ) if p else "  Aucune donnée H2H disponible."
 
-    home_avg_scored   = avg(home_team_stats, ["goals", "for",     "average", "total"])
-    home_avg_conceded = avg(home_team_stats, ["goals", "against", "average", "total"])
-    home_avg_shots    = avg(home_team_stats, ["shots", "on",      "average", "total"])
-    away_avg_scored   = avg(away_team_stats, ["goals", "for",     "average", "total"])
-    away_avg_conceded = avg(away_team_stats, ["goals", "against", "average", "total"])
-    away_avg_shots    = avg(away_team_stats, ["shots", "on",      "average", "total"])
+    return f"""Tu es un expert en analyse pré-match pour paris sportifs professionnels.
+Toutes tes prédictions sont BASÉES SUR LES DONNÉES FOURNIES, pas sur des généralités.
 
-    home_form = avg(home_team_stats, ["form"])
-    away_form = avg(away_team_stats, ["form"])
+═══════════════════════════════════════════════════════
+MATCH : {home} (DOM.) vs {away} (EXT.)
+COMPÉTITION : {league} ({country})  |  COUP D'ENVOI : {ko_raw}
+═══════════════════════════════════════════════════════
 
-    return f"""Tu es un expert en analyse pré-match pour paris sportifs.
+── STATISTIQUES DE SAISON ──────────────────────────────
+                          {home:<28} {away:<28}
+Buts marqués (moy/match): {h.get("avg_goals_for","N/A"):<28} {a.get("avg_goals_for","N/A"):<28}
+Buts encaissés (moy/mt) : {h.get("avg_goals_against","N/A"):<28} {a.get("avg_goals_against","N/A"):<28}
+Buts à domicile (moy/mt): {h.get("avg_goals_for_home","N/A"):<28} {a.get("avg_goals_for_away","N/A"):<28}
+Tirs totaux (moy/match)  : {h.get("avg_shots_total","N/A"):<28} {a.get("avg_shots_total","N/A"):<28}
+Tirs cadrés (moy/match)  : {h.get("avg_shots_on","N/A"):<28} {a.get("avg_shots_on","N/A"):<28}
+Clean sheets (total)     : {h.get("clean_sheet_total","N/A"):<28} {a.get("clean_sheet_total","N/A"):<28}
+Matchs sans marquer      : {h.get("failed_to_score","N/A"):<28} {a.get("failed_to_score","N/A"):<28}
+Forme (5 derniers)       : {h.get("form","N/A")[-5:] if h.get("form","N/A") != "N/A" else "N/A":<28} {a.get("form","N/A")[-5:] if a.get("form","N/A") != "N/A" else "N/A":<28}
+Bilan saison (V/N/D)     : {h.get("wins_total","?")}V/{h.get("draws_total","?")}N/{h.get("loses_total","?")}D{"":<15} {a.get("wins_total","?")}V/{a.get("draws_total","?")}N/{a.get("loses_total","?")}D
 
-MATCH À VENIR :
-- Compétition : {league} ({country})
-- {home} (dom.)  vs  {away} (ext.)
-- Coup d'envoi : {ko_time}
+── RÉPARTITION TEMPORELLE DES BUTS MARQUÉS ─────────────
+{home} :
+{h.get("goal_timing", "  N/A")}
+{away} :
+{a.get("goal_timing", "  N/A")}
 
-STATISTIQUES DE SAISON (moyennes par match) :
-                      {home:<28} {away:<28}
-Buts marqués :        {home_avg_scored:<28} {away_avg_scored:<28}
-Buts encaissés :      {home_avg_conceded:<28} {away_avg_conceded:<28}
-Tirs cadrés moy. :    {home_avg_shots:<28} {away_avg_shots:<28}
-Forme récente :       {home_form:<28} {away_form:<28}
+── TOP BUTEURS & PASSEURS ──────────────────────────────
+{home} :
+{scorers_home_txt}
+{away} :
+{scorers_away_txt}
 
-HISTORIQUE CONFRONTATIONS DIRECTES (H2H) :
-{h2h_summary(h2h)}
+── ABSENCES (BLESSÉS / SUSPENDUS) ─────────────────────
+{home} :
+{injuries_home_txt}
+{away} :
+{injuries_away_txt}
 
-MISSION :
-Analyse et génère un bulletin pré-match complet en français, format strict :
+── COMPOSITIONS PROBABLES ──────────────────────────────
+{home} :
+{lineup_home_txt}
+{away} :
+{lineup_away_txt}
 
-🏆 FAVORI : [équipe favorite et % de confiance estimé]
-⚽ PRONO BUTS : [Over/Under 2.5 ou autre seuil pertinent + justification]
-🎯 PRONO TIRS : [fourchette tirs attendus dom. / ext. sur la base de leurs moyennes]
-📌 PARI RECOMMANDÉ : [intitulé du pari le plus solide]
-📈 COTE CIBLE : [fourchette]
-💪 CONFIANCE : [Faible / Moyenne / Élevée]
+── HISTORIQUE H2H (10 derniers matchs) ─────────────────
+{h2h_block}
+── PATTERNS H2H ────────────────────────────────────────
+{h2h_stats}
 
-🔍 ARGUMENTS :
-• [argument 1 basé sur les stats de saison]
-• [argument 2 basé sur le H2H]
-• [argument 3 si pertinent]
+═══════════════════════════════════════════════════════
+MISSION : Génère une analyse pré-match COMPLÈTE et DÉTAILLÉE.
+Utilise UNIQUEMENT les données ci-dessus. Réponds en français.
+Respecte SCRUPULEUSEMENT ce format de sortie (une ligne par marché) :
 
-⚠️ RISQUES :
-• [risque 1]
-• [risque 2 si pertinent]
+## MARCHÉS RÉSULTATS
+1N2 : [prédiction] | Cote : [fourchette] | ★★★★☆
+Double Chance : [prédiction (1N, N2 ou 12)] | Cote : [fourchette] | ★★★★★
+DNB : [équipe gagnante si pas de nul] | Cote : [fourchette] | ★★★★☆
+Score Exact : [X-X le plus probable] | Cote : [fourchette] | ★★★☆☆
+Score Multichance : [X-X / X-X / X-X] | Cote : [fourchette] | ★★★☆☆
+Résultat+Buts : [ex. Dom. Gagne + Over 2.5] | Cote : [fourchette] | ★★★☆☆
+Résultat+BTTS : [ex. Dom. Gagne + BTTS Oui] | Cote : [fourchette] | ★★★☆☆
+DC+Buts : [ex. 1N + Over 2.5] | Cote : [fourchette] | ★★★☆☆
+DC+BTTS : [ex. 1N + BTTS Oui] | Cote : [fourchette] | ★★★☆☆
+Gagne sans concéder : [équipe] | Cote : [fourchette] | ★★★☆☆
+Gagne 1ère MT : [équipe ou Nul] | Cote : [fourchette] | ★★★☆☆
+Gagne 2 MT : [équipe] | Cote : [fourchette] | ★★☆☆☆
+
+## MARCHÉS BUTEURS
+Buteur Simple : [Nom Prénom (équipe)] | Cote : [fourchette] | ★★★★☆
+1er Buteur : [Nom Prénom (équipe)] | Cote : [fourchette] | ★★★☆☆
+Dernier Buteur : [Nom Prénom (équipe)] | Cote : [fourchette] | ★★☆☆☆
+Joueur Décisif : [Nom Prénom — Buteur ou Passeur] | Cote : [fourchette] | ★★★★☆
+DC Buteurs : [Joueur A ou Joueur B] | Cote : [fourchette] | ★★★★★
+Buteur+Équipe Gagne : [Joueur + Équipe gagne] | Cote : [fourchette] | ★★★★☆
+Type de But : [Tête / Penalty / Coup Franc / Hors surface — le plus probable] | Cote : [fourchette] | ★★★☆☆
+
+## MARCHÉS TIRS
+Tirs Totaux Match : [Over/Under X.5] | Cote : [fourchette] | ★★★★☆
+Tirs Cadrés Match : [Over/Under X.5] | Cote : [fourchette] | ★★★★☆
+Tirs Totaux Dom. : [Over/Under X.5] | Cote : [fourchette] | ★★★☆☆
+Tirs Totaux Ext. : [Over/Under X.5] | Cote : [fourchette] | ★★★☆☆
+Plus de Tirs Cadrés : [équipe dominante] | Cote : [fourchette] | ★★★★☆
+
+## MARCHÉS MI-TEMPS
+1ère MT Résultat : [1 / X / 2 ou DC] | Cote : [fourchette] | ★★★★☆
+MT/Fin de Match : [ex. X/1 ou 1/1] | Cote : [fourchette] | ★★★☆☆
+Score Exact 1ère MT : [X-X] | Cote : [fourchette] | ★★☆☆☆
+Buts 1ère MT : [Over/Under X.5] | Cote : [fourchette] | ★★★☆☆
+Plus de Buts : [1ère MT ou 2ème MT] | Cote : [fourchette] | ★★★★☆
+CS 1ère MT Dom. : [Oui / Non] | Cote : [fourchette] | ★★★☆☆
+
+## MARCHÉS TIMING
+Équipe 1er But : [équipe la plus probable] | Cote : [fourchette] | ★★★★☆
+Minute 1er But : [0-15 / 16-30 / 31-45 / 46-60 / 61-75 / 76-90] | Cote : [fourchette] | ★★★☆☆
+Dernier But : [équipe ou période] | Cote : [fourchette] | ★★★☆☆
+
+## TOP 3 PICKS
+1. [Marché exact] — [Raison en 1 phrase basée sur les stats] | ★★★★★
+2. [Marché exact] — [Raison en 1 phrase] | ★★★★☆
+3. [Marché exact] — [Raison en 1 phrase] | ★★★★☆
+═══════════════════════════════════════════════════════
 """
 
 
-def analyze_prematch_with_openai(fixture: dict, home_ts: dict, away_ts: dict, h2h: list[dict]) -> str:
+def analyze_prematch_with_openai(
+    fixture: dict,
+    home_ts: dict,
+    away_ts: dict,
+    h2h: list[dict],
+    top_scorers: list[dict],
+    injuries: list[dict],
+    lineups: list[dict],
+) -> str:
     if not OPENAI_API_KEY:
         return ""
     try:
@@ -450,28 +692,51 @@ def analyze_prematch_with_openai(fixture: dict, home_ts: dict, away_ts: dict, h2
     except ImportError:
         return ""
 
-    home = fixture["teams"]["home"]["name"]
-    away = fixture["teams"]["away"]["name"]
-    print(f"\n  {BLUE}{BOLD}⚙️  Analyse IA pré-match : {home} vs {away}...{RESET}")
+    home    = fixture["teams"]["home"]["name"]
+    away    = fixture["teams"]["away"]["name"]
+    home_id = fixture["teams"]["home"]["id"]
+    away_id = fixture["teams"]["away"]["id"]
+
+    print(f"\n  {BLUE}{BOLD}⚙️  Analyse IA pré-match complète : {home} vs {away}...{RESET}")
+
+    home_metrics   = extract_season_metrics(home_ts)
+    away_metrics   = extract_season_metrics(away_ts)
+    h2h_patterns   = analyze_h2h_patterns(h2h, home_id, away_id)
+
+    scorers_home   = format_top_scorers(top_scorers, home_id)
+    scorers_away   = format_top_scorers(top_scorers, away_id)
+    injuries_home  = format_injuries(injuries, home_id)
+    injuries_away  = format_injuries(injuries, away_id)
+    lineup_home    = format_lineups(lineups, home_id)
+    lineup_away    = format_lineups(lineups, away_id)
+
     try:
         client = OpenAI(api_key=OPENAI_API_KEY)
-        prompt = build_prematch_prompt(fixture, home_ts, away_ts, h2h)
+        prompt = build_prematch_prompt(
+            fixture,
+            home_metrics, away_metrics,
+            h2h_patterns,
+            scorers_home, scorers_away,
+            injuries_home, injuries_away,
+            lineup_home, lineup_away,
+        )
         response = client.chat.completions.create(
             model=OPENAI_MODEL,
             messages=[
                 {
                     "role": "system",
                     "content": (
-                        "Tu es un analyste de paris sportifs professionnel. "
-                        "Tu fais des analyses pré-match précises et argumentées, "
-                        "basées sur les statistiques de saison et l'historique. "
+                        "Tu es un analyste de paris sportifs professionnel de haut niveau. "
+                        "Tu fournis des analyses pré-match ultra-détaillées couvrant TOUS les marchés demandés. "
+                        "Tu respectes STRICTEMENT le format de sortie (## sections + une ligne par marché). "
+                        "Tu bases tes prédictions sur les statistiques fournies, pas sur des généralités. "
                         "Tu réponds toujours en français."
                     ),
                 },
                 {"role": "user", "content": prompt},
             ],
-            temperature=0.35,
-            max_tokens=700,
+            temperature=0.3,
+            max_tokens=2000,
         )
         rec = response.choices[0].message.content.strip()
         sep = "─" * 60
@@ -723,7 +988,38 @@ def send_telegram_live_alert(
         print(f"  {GREEN}📱 Alerte LIVE Telegram envoyée{RESET}")
 
 
+def _extract_section(text: str, section: str) -> str:
+    """
+    Extrait le contenu entre ## section et le prochain ## ou fin de texte.
+    Retourne les lignes de marchés (sans l'en-tête ## lui-même).
+    """
+    lines    = text.splitlines()
+    in_block = False
+    result:  list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("## ") and section.upper() in stripped.upper():
+            in_block = True
+            continue
+        if in_block:
+            if stripped.startswith("## "):
+                break
+            if stripped:
+                result.append(stripped)
+    return "\n".join(result)
+
+
+def _extract_top3(text: str) -> str:
+    """Extrait le bloc TOP 3 PICKS."""
+    return _extract_section(text, "TOP 3")
+
+
 def send_telegram_prematch(fixture: dict, ai_text: str) -> None:
+    """
+    Envoie 2 messages Telegram structurés pour l'analyse pré-match.
+    Message 1 : Marchés Résultats + Buteurs
+    Message 2 : Marchés Tirs + Mi-temps + Timing + Top 3 Picks
+    """
     home    = fixture["teams"]["home"]["name"]
     away    = fixture["teams"]["away"]["name"]
     league  = fixture["league"]["name"]
@@ -731,39 +1027,56 @@ def send_telegram_prematch(fixture: dict, ai_text: str) -> None:
     ko_raw  = fixture["fixture"].get("date", "")
 
     try:
-        ko_dt   = datetime.fromisoformat(ko_raw.replace("Z", "+00:00"))
-        ko_str  = ko_dt.strftime("%H:%M")
+        ko_dt  = datetime.fromisoformat(ko_raw.replace("Z", "+00:00"))
+        ko_str = ko_dt.strftime("%H:%M")
     except Exception:
-        ko_str = ko_raw[:16] if ko_raw else "?"
+        ko_str = ko_raw[11:16] if len(ko_raw) >= 16 else "?"
 
-    favori    = _extract_field(ai_text, "FAVORI")          or "—"
-    prono_b   = _extract_field(ai_text, "PRONO BUTS")      or "—"
-    prono_t   = _extract_field(ai_text, "PRONO TIRS")      or "—"
-    pari      = _extract_field(ai_text, "PARI RECOMMANDÉ") or "—"
-    cote      = _extract_field(ai_text, "COTE CIBLE")      or "—"
-    confiance = _extract_field(ai_text, "CONFIANCE")       or "—"
-    args_lines = [l.strip() for l in ai_text.splitlines() if l.strip().startswith("•")]
-    args_block = "\n".join(args_lines[:3]) if args_lines else "—"
-
-    message = (
+    header = (
         f"📋 *ANALYSE PRÉ-MATCH*\n"
-        f"\n"
         f"⚽ *{home}* vs *{away}*\n"
-        f"🏆 {league} ({country})\n"
-        f"⏰ Coup d'envoi : *{ko_str}*\n"
-        f"\n"
-        f"🏆 Favori : {favori}\n"
-        f"⚽ Buts : {prono_b}\n"
-        f"🎯 Tirs : {prono_t}\n"
-        f"\n"
-        f"📌 *Pari : {pari}*\n"
-        f"📈 Cote : {cote}  |  💪 Confiance : {confiance}\n"
-        f"\n"
-        f"🔍 Arguments :\n{args_block}"
+        f"🏆 {league} ({country})  |  ⏰ *{ko_str}*\n"
+        f"{'─' * 32}\n"
     )
 
-    if _tg_send(message):
-        print(f"  {GREEN}📱 Bulletin pré-match Telegram envoyé : {home} vs {away}{RESET}")
+    # ── Message 1 : Résultats + Buteurs ──────────────────────────────────────
+    resultats = _extract_section(ai_text, "RÉSULTATS") or "_Données insuffisantes_"
+    buteurs   = _extract_section(ai_text, "BUTEURS")   or "_Données insuffisantes_"
+
+    msg1 = (
+        f"{header}"
+        f"\n🏆 *MARCHÉS RÉSULTATS*\n"
+        f"{resultats}\n"
+        f"\n⚽ *MARCHÉS BUTEURS*\n"
+        f"{buteurs}"
+    )
+
+    # ── Message 2 : Tirs + Mi-temps + Timing + Top picks ─────────────────────
+    tirs     = _extract_section(ai_text, "TIRS")    or "_Données insuffisantes_"
+    mitemps  = _extract_section(ai_text, "MI-TEMPS") or "_Données insuffisantes_"
+    timing   = _extract_section(ai_text, "TIMING")  or "_Données insuffisantes_"
+    top3     = _extract_top3(ai_text)               or "_Voir détails ci-dessus_"
+
+    msg2 = (
+        f"{header}"
+        f"\n🎯 *MARCHÉS TIRS*\n"
+        f"{tirs}\n"
+        f"\n🕐 *MARCHÉS MI-TEMPS*\n"
+        f"{mitemps}\n"
+        f"\n⏱️ *MARCHÉS TIMING*\n"
+        f"{timing}\n"
+        f"\n{'─' * 32}\n"
+        f"🏆 *TOP 3 PICKS DU MATCH*\n"
+        f"{top3}"
+    )
+
+    sent = 0
+    if _tg_send(msg1): sent += 1
+    time.sleep(0.5)    # évite le rate-limit Telegram
+    if _tg_send(msg2): sent += 1
+
+    if sent > 0:
+        print(f"  {GREEN}📱 Bulletin pré-match Telegram ({sent}/2 msgs) : {home} vs {away}{RESET}")
 
 
 def send_telegram_startup() -> None:
@@ -930,6 +1243,9 @@ def run_prematch_check(prematch_analyzed: set[int]) -> None:
     season = current_season()
     analyzed_count = 0
 
+    # Top scorers ligue : 1 seul appel pour tous les matchs de la fenêtre
+    league_topscorers_cache: dict[int, list[dict]] = {}
+
     for fx, ko_dt in upcoming:
         fixture_id = fx["fixture"]["id"]
         home       = fx["teams"]["home"]["name"]
@@ -946,14 +1262,22 @@ def run_prematch_check(prematch_analyzed: set[int]) -> None:
         home_id    = fx["teams"]["home"]["id"]
         away_id    = fx["teams"]["away"]["id"]
 
-        home_ts = get_team_season_stats(home_id, league_id, season)
-        away_ts = get_team_season_stats(away_id, league_id, season)
-        h2h     = get_head_to_head(home_id, away_id, last=5)
+        home_ts  = get_team_season_stats(home_id, league_id, season)
+        away_ts  = get_team_season_stats(away_id, league_id, season)
+        h2h      = get_head_to_head(home_id, away_id, last=10)
+        injuries = get_fixture_injuries(fixture_id)
+        lineups  = get_fixture_lineups(fixture_id)
 
-        ai_text = analyze_prematch_with_openai(fx, home_ts, away_ts, h2h)
+        # Cache top scorers par ligue (1 appel maxi par ligue)
+        if league_id not in league_topscorers_cache:
+            league_topscorers_cache[league_id] = get_league_topscorers(league_id, season)
+        top_scorers = league_topscorers_cache[league_id]
 
-        dummy_stats: dict = {}
-        save_to_history("PREMATCH", fx, dummy_stats, ai_text, danger_score=0.0, xg_total=None)
+        ai_text = analyze_prematch_with_openai(
+            fx, home_ts, away_ts, h2h, top_scorers, injuries, lineups
+        )
+
+        save_to_history("PREMATCH", fx, {}, ai_text, danger_score=0.0, xg_total=None)
         send_telegram_prematch(fx, ai_text)
 
         prematch_analyzed.add(fixture_id)
@@ -1011,8 +1335,24 @@ def run_simulation() -> None:
         {"fixture": {"date": "2024-04-21"}, "teams": {"home": {"name": "OM"}, "away": {"name": "PSG"}}, "goals": {"home": 0, "away": 2}},
     ]
 
+    fake_top_scorers: list[dict] = [
+        {"player": {"name": "Kylian Mbappé"},    "statistics": [{"team": {"id": 85}, "goals": {"total": 22, "assists": 8}}]},
+        {"player": {"name": "Bradley Barcola"},  "statistics": [{"team": {"id": 85}, "goals": {"total": 9,  "assists": 5}}]},
+        {"player": {"name": "Vitinha"},           "statistics": [{"team": {"id": 85}, "goals": {"total": 5,  "assists": 7}}]},
+        {"player": {"name": "Pierre-Emerick Aubameyang"}, "statistics": [{"team": {"id": 91}, "goals": {"total": 13, "assists": 4}}]},
+        {"player": {"name": "Ismaïla Sarr"},     "statistics": [{"team": {"id": 91}, "goals": {"total": 7,  "assists": 3}}]},
+        {"player": {"name": "Amine Harit"},      "statistics": [{"team": {"id": 91}, "goals": {"total": 4,  "assists": 6}}]},
+    ]
+    fake_injuries: list[dict] = [
+        {"team": {"id": 85}, "player": {"name": "Lucas Hernandez", "reason": "Blessure genou"}},
+        {"team": {"id": 91}, "player": {"name": "Leonardo Balerdi", "reason": "Suspension"}},
+    ]
+
     print(f"  Match : PSG vs OM  (KO dans ~1h45)\n")
-    pm_ai = analyze_prematch_with_openai(fake_prematch, fake_home_ts, fake_away_ts, fake_h2h)
+    pm_ai = analyze_prematch_with_openai(
+        fake_prematch, fake_home_ts, fake_away_ts, fake_h2h,
+        fake_top_scorers, fake_injuries, []
+    )
     save_to_history("PREMATCH", fake_prematch, {}, pm_ai, 0.0, None)
     send_telegram_prematch(fake_prematch, pm_ai)
 
